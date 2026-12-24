@@ -73,11 +73,8 @@ int ewok_https_close_compat(int fd);
 int ewok_https_select_compat(int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout);
 int ewok_https_getsockopt_compat(int fd, int level, int optname, void *optval, void *optlen);
 int ewok_https_getentropy_compat(void *buf, size_t len);
-void ewok_https_entropy_fill(void *buf, size_t len);
+int ewok_https_entropy_fill(void *buf, size_t len);
 int ewok_https_validation_time(uint32_t *days, uint32_t *seconds);
-uint64_t ewok_https_entropy_word(void);
-int ewok_https_month_from_abbrev(const char *mon);
-int64_t ewok_https_days_from_civil(int year, unsigned month, unsigned day);
 const char* ewok_gai_strerror_compat(int ecode);
 void ewok_freeaddrinfo_compat(struct addrinfo *res);
 
@@ -94,8 +91,6 @@ void ewok_freeaddrinfo_compat(struct addrinfo *res);
 
 #define EWOK_HTTPS_FAKE_URANDOM_FD (-0x7070)
 
-uint64_t ewok_https_entropy_state = 0;
-
 /*
  * Why the most recent non-blocking connect attempt failed. A timed-out
  * non-blocking connect leaves errno == EINPROGRESS, so printing errno after
@@ -106,109 +101,42 @@ uint64_t ewok_https_entropy_state = 0;
  */
 static char private_BearHttps_last_connect_reason[128] = "unknown error";
 
-uint64_t ewok_https_entropy_word(void) {
-    struct timespec ts;
-    uint64_t usec = 0;
-    uint64_t mix;
-
-    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
-        usec = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-    }
-    mix = usec;
-    mix ^= ((uint64_t)(uint32_t)time(NULL) << 32);
-    mix ^= (uint64_t)(uint32_t)getpid();
-    mix ^= (uint64_t)&mix;
-    mix ^= ewok_https_entropy_state + 0x9e3779b97f4a7c15ULL;
-    mix ^= mix << 13;
-    mix ^= mix >> 7;
-    mix ^= mix << 17;
-    if (mix == 0) {
-        mix = 0x2545f4914f6cdd1dULL;
-    }
-    ewok_https_entropy_state = mix;
-    return mix;
-}
-
-int ewok_https_month_from_abbrev(const char *mon) {
-    static const char *months[] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-    };
-
-    for (int i = 0; i < 12; ++i) {
-        if (strcmp(mon, months[i]) == 0) {
-            return i + 1;
-        }
-    }
-    return -1;
-}
-
-int64_t ewok_https_days_from_civil(int year, unsigned month, unsigned day) {
-    year -= month <= 2;
-    const int era = (year >= 0 ? year : year - 399) / 400;
-    const unsigned yoe = (unsigned)(year - era * 400);
-    const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return (int64_t)era * 146097 + (int64_t)doe - 719468;
-}
-
 int ewok_https_validation_time(uint32_t *days, uint32_t *seconds) {
-    static bool cached = false;
-    static uint32_t cached_days = 0;
-    static uint32_t cached_seconds = 0;
-
-    if (!cached) {
-        char month_name[4] = {0};
-        int day;
-        int year;
-        int hour;
-        int minute;
-        int second;
-        int month;
-        int64_t unix_days;
-
-        if (sscanf(__DATE__, "%3s %d %d", month_name, &day, &year) != 3) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        time_t t = time(NULL);
+        if (t == (time_t)-1) {
             return -1;
         }
-        if (sscanf(__TIME__, "%d:%d:%d", &hour, &minute, &second) != 3) {
-            return -1;
-        }
-
-        month = ewok_https_month_from_abbrev(month_name);
-        if (month < 1) {
-            return -1;
-        }
-
-        unix_days = ewok_https_days_from_civil(year, (unsigned)month, (unsigned)day);
-        if (unix_days < 0) {
-            return -1;
-        }
-
-        cached_days = (uint32_t)(719528 + unix_days);
-        cached_seconds = (uint32_t)(hour * 3600 + minute * 60 + second);
-        cached = true;
+        ts.tv_sec = t;
+        ts.tv_nsec = 0;
     }
-
+    int64_t sec = (int64_t)ts.tv_sec;
+    int64_t unix_days = sec / 86400;
+    int64_t rem = sec % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        unix_days -= 1;
+    }
+    if (unix_days < -719528) {
+        return -1;
+    }
     if (days != NULL) {
-        *days = cached_days;
+        *days = (uint32_t)(719528 + unix_days);
     }
     if (seconds != NULL) {
-        *seconds = cached_seconds;
+        *seconds = (uint32_t)(sec - unix_days * 86400);
     }
     return 0;
 }
 
-void ewok_https_entropy_fill(void *buf, size_t len) {
-    unsigned char *out = (unsigned char *)buf;
-
-    while (len > 0) {
-        uint64_t word = ewok_https_entropy_word();
-        size_t chunk = len > sizeof(word) ? sizeof(word) : len;
-        memcpy(out, &word, chunk);
-        out += chunk;
-        len -= chunk;
-        usleep(1);
+int ewok_https_entropy_fill(void *buf, size_t len) {
+    if (buf == NULL && len > 0) {
+        errno = EINVAL;
+        return -1;
     }
+    /* Delegate to compat (chunks <= 256 and calls real libc getentropy fail-closed). */
+    return ewok_https_getentropy_compat(buf, len);
 }
 
 int ewok_https_open_compat(const char *path, int flags, ...) {
@@ -224,7 +152,9 @@ int ewok_https_open_compat(const char *path, int flags, ...) {
 
 ssize_t ewok_https_read_compat(int fd, void *buf, size_t len) {
     if (fd == EWOK_HTTPS_FAKE_URANDOM_FD) {
-        ewok_https_entropy_fill(buf, len);
+        if (ewok_https_entropy_fill(buf, len) != 0) {
+            return -1;
+        }
         return (ssize_t)len;
     }
     #undef read
@@ -349,14 +279,28 @@ int ewok_https_getsockopt_compat(int fd, int level, int optname, void *optval, v
     return ret;
 }
 
+/* Call real libc getentropy() inside this #undef region (libc max chunk 256B). */
+#undef getentropy
+#include <sys/random.h>
 int ewok_https_getentropy_compat(void *buf, size_t len) {
-    if (buf == NULL) {
+    unsigned char *p = (unsigned char *)buf;
+    if (buf == NULL && len > 0) {
         errno = EINVAL;
         return -1;
     }
-    ewok_https_entropy_fill(buf, len);
+    while (len > 0) {
+        size_t chunk = len > 256 ? 256 : len;
+        if (getentropy(p, chunk) != 0) {
+            return -1;
+        }
+        p += chunk;
+        len -= chunk;
+    }
     return 0;
 }
+/* Re-bind macro so every subsequent getentropy() in the amalgamation (including
+ * seeder_getentropy) routes through the fail-closed compat wrapper above. */
+#define getentropy ewok_https_getentropy_compat
 
 static int ewok_https_set_socket_timeout(int fd, long timeout_ms) {
     struct timeval timeout;
@@ -16880,6 +16824,12 @@ const br_config_option *br_get_config(void);
  * TODO: enrich the list of detected system.
  */
 
+/* EwokOS: force BR_USE_GETENTROPY=1 before autodetection so #ifndef below keeps it
+ * and br_prng_seeder_system selects seeder_getentropy (never plain urandom). */
+#ifndef BR_USE_GETENTROPY
+#define BR_USE_GETENTROPY 1
+#endif
+
 #ifndef BR_USE_URANDOM
 #if defined _AIX \
     || defined __ANDROID__ \
@@ -21347,7 +21297,7 @@ BearHttpsResponse *private_newBearHttpsResponse();
 
 
 
-void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, const char *hostname,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size) ;
+int private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, const char *hostname,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size) ;
 
 /* TLS session resumption cache (defined next to start_bearssl_props). */
 static void private_BearHttps_session_cache_store(const char *host, int port, const br_ssl_session_parameters *params);
@@ -95284,7 +95234,10 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
 
            const char *chosen_host = self->custom_bear_dns ? self->custom_bear_dns : requisition_props->hostname;
            response->insecure = self->insecure;
-           private_BearHttpsResponse_start_bearssl_props(response,chosen_host,self->trust_anchors,self->trusted_anchors_size);
+           if(private_BearHttpsResponse_start_bearssl_props(response,chosen_host,self->trust_anchors,self->trusted_anchors_size) != 0 || BearHttpsResponse_error(response)){
+               private_BearHttpsRequisitionProps_free(requisition_props);
+               return response;
+           }
            if(tlsphase_dbg){
                /* init_full/reset are pure CPU; force the handshake to complete
                 * now so the phase timer measures it (the lazy path would fold
@@ -96515,7 +96468,18 @@ static int private_BearHttps_ka_release(BearHttpsResponse *self){
     return 1;
 }
 
-void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, const char *hostname,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size) {
+static int private_BearHttpsResponse_tls_start_fail(BearHttpsResponse *self, const char *msg){
+    BearHttpsResponse_set_error(self, msg, BEARSSL_HTTPS_FAILT_TO_START_UNISOCKET);
+    br_ssl_client_zero(&self->ssl_client);
+    self->is_https = false;
+    if (self->connection_file_descriptor > 0) {
+        Universal_close(self->connection_file_descriptor);
+    }
+    self->connection_file_descriptor = 0;
+    return -1;
+}
+
+int private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, const char *hostname,br_x509_trust_anchor *trust_anchors, size_t trusted_anchors_size) {
     unsigned char entropy_seed[48];
     uint32_t cert_days = 0;
     uint32_t cert_seconds = 0;
@@ -96535,13 +96499,18 @@ void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, cons
         self->insecure_context.vtable = &br_x509_insecure_vtable;
         br_ssl_engine_set_x509(&self->ssl_client.eng, &self->insecure_context.vtable);
     }
-    if (ewok_https_validation_time(&cert_days, &cert_seconds) == 0) {
-        br_x509_minimal_set_time(xc, cert_days, cert_seconds);
+    if (ewok_https_validation_time(&cert_days, &cert_seconds) != 0) {
+        return private_BearHttpsResponse_tls_start_fail(self, "TLS validation time failure");
     }
+    br_x509_minimal_set_time(xc, cert_days, cert_seconds);
     br_ssl_engine_set_all_flags(& self->ssl_client.eng, BR_OPT_TOLERATE_NO_CLIENT_AUTH);
     br_ssl_engine_set_buffer(&self->ssl_client.eng, self->bear_buffer, sizeof(self->bear_buffer), 1);
 
-    ewok_https_entropy_fill(entropy_seed, sizeof(entropy_seed));
+    if (ewok_https_entropy_fill(entropy_seed, sizeof(entropy_seed)) != 0) {
+        /* Fail closed: never inject a partially filled/uninitialized seed. */
+        memset(entropy_seed, 0, sizeof(entropy_seed));
+        return private_BearHttpsResponse_tls_start_fail(self, "TLS entropy source failure");
+    }
     br_ssl_engine_inject_entropy(&self->ssl_client.eng, entropy_seed, sizeof(entropy_seed));
     memset(entropy_seed, 0, sizeof(entropy_seed));
     /* Advertise ALPN only when HTTP/2 is enabled, so the default ClientHello is
@@ -96574,6 +96543,7 @@ void private_BearHttpsResponse_start_bearssl_props(BearHttpsResponse *self, cons
                   private_BearHttps_sock_write,
                   &self->connection_file_descriptor
     );
+    return 0;
 }
 
 

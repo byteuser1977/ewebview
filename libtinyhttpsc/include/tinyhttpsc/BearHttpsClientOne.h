@@ -41,6 +41,7 @@ extern "C" {
 typedef struct BearHttpsRequest BearHttpsRequest;
 typedef struct BearHttpsResponse BearHttpsResponse;
 typedef struct BearHttpsClientDnsProvider BearHttpsClientDnsProvider;
+struct addrinfo;
 
 /* BearHttpsRequest functions */
 BearHttpsRequest * newBearHttpsRequest_with_url_ownership_config(char *url, short url_ownership_mode);
@@ -99,19 +100,15 @@ int br_ssl_engine_last_error(void *eng);
 
 /* Ewok compatibility functions */
 int ewok_https_validation_time(uint32_t *days, uint32_t *seconds);
-void ewok_https_entropy_fill(void *buf, size_t len);
+int ewok_https_entropy_fill(void *buf, size_t len);
 int ewok_https_open_compat(const char *path, int flags, ...);
 ssize_t ewok_https_read_compat(int fd, void *buf, size_t len);
 int ewok_https_close_compat(int fd);
-int ewok_https_fcntl_compat(int fd, int cmd, ...);
 int ewok_https_select_compat(int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout);
 int ewok_https_getsockopt_compat(int fd, int level, int optname, void *optval, void *optlen);
 int ewok_https_getentropy_compat(void *buf, size_t len);
 const char* ewok_gai_strerror_compat(int ecode);
 void ewok_freeaddrinfo_compat(struct addrinfo *res);
-uint64_t ewok_https_entropy_word(void);
-int ewok_https_month_from_abbrev(const char *mon);
-int64_t ewok_https_days_from_civil(int year, unsigned month, unsigned day);
 
 #ifdef __cplusplus
 }

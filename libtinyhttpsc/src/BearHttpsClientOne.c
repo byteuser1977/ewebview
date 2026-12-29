@@ -1188,6 +1188,9 @@ int Universal_getsockopt(
 );
 
 Universal_hostent *Universal_gethostbyname(const char *hostname);
+#if defined(__ewokos__)
+void dns_set_timeout_ms(int timeout_ms);
+#endif
 
 
 
@@ -20478,6 +20481,9 @@ $$    $$/ $$       |$$$/    $$$ |$$    $$ |/     $$/ $$ | $$ | $$ |
 
 #define BEARSSL_HEADER_CHUNK           200
 #define BEARSSL_HEADER_REALLOC_FACTOR    3
+/* Hard ceiling on accumulated HTTP response headers: an endless header stream
+ * must fail the request instead of growing until OOM. */
+#define BEARSSL_MAX_HEADER_BYTES      (64 * 1024)
 #define BEARSSL_MAX_REDIRECTIONS        10
 #define BEARSSL_BODY_CHUNK_SIZE       1024
 #define BEARSSL_BODY_REALLOC_FACTOR      1.5
@@ -94509,6 +94515,9 @@ static int private_BearHttps_connect_host(BearHttpsRequest *self, BearHttpsRespo
     char ip_snapshot[4][BEARSSL_DNS_CACHE_IP_SIZE];
     int ip_count = 0;
     PRIVATE_DNS_LOCK();
+#if defined(__ewokos__)
+    dns_set_timeout_ms(self->connection_timeout > 0 ? self->connection_timeout : BEARSSL_TIMEOUT);
+#endif
     Universal_hostent *he = Universal_gethostbyname(host);
     if(he != NULL) {
         for(int i = 0; he->h_addr_list[i] != NULL && ip_count < 4; i++) {
@@ -95152,7 +95161,9 @@ BearHttpsResponse * BearHttpsRequest_fetch(BearHttpsRequest *self){
 
     int uni_start = Universal_start_all();
     if (uni_start != 0) {
-        BearHttpsResponse_set_error(response, "failt to start unisocket",BEARSSL_HTTPS_FAILT_TO_START_UNISOCKET);
+        response = private_newBearHttpsResponse();
+        if (response != NULL)
+            BearHttpsResponse_set_error(response, "failt to start unisocket",BEARSSL_HTTPS_FAILT_TO_START_UNISOCKET);
         return response;
     }
 
@@ -96049,14 +96060,30 @@ void private_BearHttpsResponse_read_til_end_of_headers_or_reach_limit(
 
 
     self->raw_content = (unsigned char *)BearsslHttps_allocate(chunk_size+2);
+    if(self->raw_content == NULL){
+        private_BearHttps_evict_dns(self->tls_hostname);
+        BearHttpsResponse_set_error(self,"out of memory reading http headers",BEARSSL_HTTPS_INVALID_HTTP_RESPONSE);
+        return;
+    }
     long content_allocated  = chunk_size;
     long content_size = 0;
     while(true){
         //apply the factor realloc
         while(content_size + chunk_size >= content_allocated -2 ){
-
-            content_allocated = (long)(content_allocated * factor_headers_growth);
-            self->raw_content = (unsigned char*)BearsslHttps_reallocate(self->raw_content,content_allocated);
+            long new_allocated = (long)(content_allocated * factor_headers_growth);
+            if(new_allocated <= content_allocated || new_allocated > BEARSSL_MAX_HEADER_BYTES){
+                private_BearHttps_evict_dns(self->tls_hostname);
+                BearHttpsResponse_set_error(self,"http response headers exceed the 64 KiB limit",BEARSSL_HTTPS_INVALID_HTTP_RESPONSE);
+                return;
+            }
+            unsigned char *grown = (unsigned char*)BearsslHttps_reallocate(self->raw_content,(size_t)new_allocated);
+            if(grown == NULL){
+                private_BearHttps_evict_dns(self->tls_hostname);
+                BearHttpsResponse_set_error(self,"out of memory reading http headers",BEARSSL_HTTPS_INVALID_HTTP_RESPONSE);
+                return;
+            }
+            self->raw_content = grown;
+            content_allocated = new_allocated;
         }
         //we create a buff str , to allow 'append' into the content
         unsigned char *content_point = (self->raw_content +content_size);
@@ -97202,6 +97229,8 @@ bool BearHttpsResponse_error(BearHttpsResponse*self){
 }
 
 void BearHttpsResponse_set_error(BearHttpsResponse*self,const char *msg,int error_code){
+    if(self == NULL)
+        return;
     if(getenv("TINYHTTP_DBG") != NULL)
         fprintf(stderr, "[tinydbg] SET_ERROR code=%d msg=%s (prev=%s)\n",
                 error_code, msg, self->error_msg ? self->error_msg : "-");
